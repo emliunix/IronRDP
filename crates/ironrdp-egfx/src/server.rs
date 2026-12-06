@@ -1509,18 +1509,27 @@ impl GraphicsPipelineServer {
         self.output_width = width;
         self.output_height = height;
 
+        // MS-RDPEGFX 3.2.5.3: the ResetGraphics PDU comes first. It is what
+        // tells the client to drop its current graphics state, and only after
+        // it may the server reference the old surfaces. Queuing the
+        // DeleteSurface PDUs ahead of the reset sends a DeleteSurface for a
+        // surface the client still holds in its *previous* state, which
+        // mstsc treats as a protocol fault on the graphics channel: it keeps
+        // the DVC open and keeps acknowledging frames, but never presents the
+        // replacement surface (a black window after a mid-session resize).
+        // FreeRDP is lenient about the order, which hides the bug there.
+        self.output_queue.push_back(GfxPdu::ResetGraphics(ResetGraphicsPdu {
+            width: u32::from(width),
+            height: u32::from(height),
+            monitors,
+        }));
+
         let surface_ids: Vec<_> = self.surfaces.surface_ids().collect();
         for id in surface_ids {
             self.delete_surface(id);
         }
 
         self.frames.clear_pending_frames();
-
-        self.output_queue.push_back(GfxPdu::ResetGraphics(ResetGraphicsPdu {
-            width: u32::from(width),
-            height: u32::from(height),
-            monitors,
-        }));
 
         self.reset_graphics_sent = true;
         self.state = ServerState::Ready;
@@ -2980,6 +2989,48 @@ mod capability_negotiation_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resize_queues_reset_graphics_before_delete_surface() {
+        // A server that has completed the capability handshake is in the Ready
+        // state and may hold a mapped surface.
+        let mut server = GraphicsPipelineServer::new(Box::new(DefaultsHandler));
+        server.state = ServerState::Ready;
+        let surface_id = server.create_surface(1920, 1080).expect("surface in Ready state");
+        assert!(server.map_surface_to_output(surface_id, 0, 0));
+        while !server.output_queue.is_empty() {
+            server.output_queue.pop_front();
+        }
+
+        server.resize_with_monitors(1440, 900, Vec::new());
+
+        // MS-RDPEGFX 3.2.5.3: the reset comes first, so the client has dropped
+        // its previous graphics state before the old surfaces are named.
+        // DeleteSurface ahead of ResetGraphics is what makes mstsc keep the
+        // channel open but never present the replacement surface.
+        let order: Vec<&str> = server
+            .output_queue
+            .iter()
+            .map(|pdu| match pdu {
+                GfxPdu::ResetGraphics(_) => "ResetGraphics",
+                GfxPdu::DeleteSurface(pdu) => match pdu.surface_id {
+                    id if id == surface_id => "DeleteSurface",
+                    _ => "DeleteSurface(other)",
+                },
+                GfxPdu::CreateSurface(_) => "CreateSurface",
+                GfxPdu::MapSurfaceToOutput(_) => "MapSurfaceToOutput",
+                _ => "other",
+            })
+            .collect();
+        assert_eq!(order, vec!["ResetGraphics", "DeleteSurface"]);
+        assert!(matches!(
+            server.output_queue.front(),
+            Some(GfxPdu::ResetGraphics(pdu)) if pdu.width == 1440 && pdu.height == 900
+        ));
+        assert_eq!(server.state, ServerState::Ready);
+        assert!(server.reset_graphics_sent);
+        assert!(server.surface_ids().next().is_none(), "old surface must be gone");
+    }
 
     #[test]
     fn valid_suspend_ack_is_honoured_without_a_tracked_sample_or_ready_state() {
